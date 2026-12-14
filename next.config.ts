@@ -9,6 +9,18 @@ const nextConfig: NextConfig = {
       },
     ],
   },
+  async rewrites() {
+    return [
+      {
+        source: '/briefing',
+        destination: '/briefing/index.html',
+      },
+      {
+        source: '/briefing/',
+        destination: '/briefing/index.html',
+      },
+    ];
+  },
 };
 
 export default nextConfig;

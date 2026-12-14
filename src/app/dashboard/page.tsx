@@ -1,5 +1,5 @@
 import { auth, signOut } from "../../auth";
-import { LogOut, User, Youtube } from "lucide-react";
+import { LogOut, PlaneTakeoff, User, Youtube } from "lucide-react";
 import styles from "./page.module.css";
 import Image from "next/image";
 import DashboardClient from "./DashboardClient";
@@ -47,6 +47,37 @@ export default async function DashboardPage() {
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+          <a
+            href="/briefing"
+            style={{
+              fontSize: '0.85rem',
+              color: '#e0f2fe',
+              textDecoration: 'none',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontWeight: 700,
+              padding: '6px 12px',
+              borderRadius: '999px',
+              background: 'linear-gradient(135deg, rgba(14,165,233,0.25), rgba(59,130,246,0.28))',
+              border: '1px solid rgba(56,189,248,0.45)',
+            }}
+          >
+            <PlaneTakeoff size={15} />
+            <span>Smart Briefing</span>
+            <span
+              style={{
+                fontSize: '0.65rem',
+                fontWeight: 800,
+                padding: '1px 6px',
+                borderRadius: '999px',
+                background: 'rgba(251,191,36,0.22)',
+                color: '#fcd34d',
+              }}
+            >
+              BETA
+            </span>
+          </a>
           <a href="https://youtu.be/opCVI8M1AkI" target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.85rem', color: '#f87171', textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '4px', fontWeight: 600 }} className="hover:text-white transition-colors">
             <Youtube size={16} /> Guide Video
           </a>

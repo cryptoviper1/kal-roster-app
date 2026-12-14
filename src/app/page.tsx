@@ -52,6 +52,43 @@ export default function LandingPage() {
             Continue without Google
           </a>
 
+          <a
+            href="/briefing"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px',
+              width: '100%',
+              padding: '14px 16px',
+              marginTop: '12px',
+              textAlign: 'center',
+              textDecoration: 'none',
+              background: 'linear-gradient(135deg, rgba(14,165,233,0.2), rgba(59,130,246,0.22))',
+              border: '1px solid rgba(56,189,248,0.45)',
+              borderRadius: '8px',
+              color: '#e0f2fe',
+              fontWeight: 700,
+              fontSize: '0.95rem',
+            }}
+          >
+            <PlaneTakeoff size={18} />
+            <span>KAL Smart Briefing Studio</span>
+            <span
+              style={{
+                fontSize: '0.68rem',
+                fontWeight: 800,
+                padding: '2px 7px',
+                borderRadius: '999px',
+                background: 'rgba(251,191,36,0.22)',
+                color: '#fcd34d',
+                border: '1px solid rgba(251,191,36,0.45)',
+              }}
+            >
+              BETA
+            </span>
+          </a>
+
         </div>
       </section>
 
