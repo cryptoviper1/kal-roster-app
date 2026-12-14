@@ -9,6 +9,19 @@ const nextConfig: NextConfig = {
       },
     ],
   },
+  async headers() {
+    return [
+      {
+        source: '/briefing/assets/:path*.mjs',
+        headers: [
+          {
+            key: 'Content-Type',
+            value: 'text/javascript; charset=utf-8',
+          },
+        ],
+      },
+    ];
+  },
   async rewrites() {
     return [
       {
