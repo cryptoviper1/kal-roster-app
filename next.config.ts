@@ -20,6 +20,24 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      {
+        source: '/briefing',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'no-cache, no-store, must-revalidate',
+          },
+        ],
+      },
+      {
+        source: '/briefing/index.html',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'no-cache, no-store, must-revalidate',
+          },
+        ],
+      },
     ];
   },
   async rewrites() {
