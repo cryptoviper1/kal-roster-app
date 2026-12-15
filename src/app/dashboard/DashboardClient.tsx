@@ -27,15 +27,38 @@ export default function DashboardClient({ initialData, isLoggedIn = false }: { i
   const [warningModal, setWarningModal] = useState<{ title: string; message: string; cText: string; dText: string } | null>(null);
 
   useEffect(() => {
-    if (initialData && initialData.calendarText) {
-      setCalText(initialData.calendarText);
+    // 1. Check sessionStorage bridge from 1-Click Bookmarklet (unlimited size, zero server storage)
+    try {
+      const importedRaw = sessionStorage.getItem("kal_roster_import");
+      if (importedRaw) {
+        sessionStorage.removeItem("kal_roster_import");
+        const parsed = JSON.parse(importedRaw) as {
+          calendarText?: string;
+          detailedText?: string;
+        };
+        const cText = parsed.calendarText || "";
+        const dText = parsed.detailedText || "";
+        if (cText || dText) {
+          setCalText(cText);
+          setDetText(dText);
+          handleParsePreviewDirect(cText, dText).catch(console.error);
+          return;
+        }
+      }
+    } catch (e) {
+      console.error("Failed to read imported roster from sessionStorage:", e);
+    }
+
+    // 2. Fallback: legacy cookie initialData
+    if (initialData && (initialData.calendarText || initialData.detailedText)) {
+      setCalText(initialData.calendarText || "");
       setDetText(initialData.detailedText || "");
 
       // Clear the HttpOnly cookie server-side (can't be done via document.cookie)
       fetch("/api/clear-cookie", { method: "DELETE" }).catch(console.error);
 
       // Auto-parse with proper error handling
-      handleParsePreviewDirect(initialData.calendarText, initialData.detailedText || "")
+      handleParsePreviewDirect(initialData.calendarText || "", initialData.detailedText || "")
         .catch(console.error);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -406,7 +429,7 @@ export default function DashboardClient({ initialData, isLoggedIn = false }: { i
             )}
           </AnimatePresence>
 
-          {/* <BookmarkletGuide /> (Temporarily hidden per user request) */}
+          {/* <BookmarkletGuide /> (Hidden until 1-click Roster auto-fetch is ready) */}
         </div>
       </div>
 
