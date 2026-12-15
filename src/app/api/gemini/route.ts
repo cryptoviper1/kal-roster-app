@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 const ALLOWED_MODELS = new Set([
+  'gemini-3.8-flash',
   'gemini-2.5-flash',
   'gemini-2.5-pro',
   'gemini-2.0-flash',
@@ -33,7 +34,7 @@ export async function POST(req: NextRequest) {
   const model =
     body?.model && ALLOWED_MODELS.has(body.model)
       ? body.model
-      : 'gemini-2.5-flash';
+      : 'gemini-3.8-flash';
   const payload = body?.payload;
   if (!payload) {
     return NextResponse.json({ error: 'Missing payload' }, { status: 400 });
