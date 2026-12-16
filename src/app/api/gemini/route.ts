@@ -32,9 +32,9 @@ export async function POST(req: NextRequest) {
   }
 
   const model =
-    body?.model && ALLOWED_MODELS.has(body.model)
+    body?.model && ALLOWED_MODELS.has(body.model) && body.model !== 'gemini-3.8-flash'
       ? body.model
-      : 'gemini-3.8-flash';
+      : 'gemini-2.5-flash';
   const payload = body?.payload;
   if (!payload) {
     return NextResponse.json({ error: 'Missing payload' }, { status: 400 });
