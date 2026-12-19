@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-const debugStatuses: string[] = [];
-
 interface RunwayEnd {
   ident: string;
   lat: number;
@@ -342,7 +340,7 @@ async function getOpenSkyAuthHeader(): Promise<Record<string, string>> {
         body: body.toString(),
       }
     );
-    if (!res.ok) { debugStatuses.push(`token ${res.status}`); return {}; }
+    if (!res.ok) return {};
     const data = (await res.json()) as { access_token?: string; expires_in?: number };
     if (data.access_token) {
       cachedOAuthToken = {
@@ -351,8 +349,7 @@ async function getOpenSkyAuthHeader(): Promise<Record<string, string>> {
       };
       return { Authorization: `Bearer ${data.access_token}` };
     }
-  } catch (e) {
-    debugStatuses.push(`token err ${(e as Error)?.name ?? 'unknown'}`);
+  } catch {
     // Fallback to anonymous
   }
   return {};
@@ -375,14 +372,11 @@ async function fetchOpenSkyJson<T>(
     const res = await fetch(url, { headers, signal: controller.signal });
     if (!res.ok) {
       console.error(`[runway-history] OpenSky ${res.status} for ${url.split('?')[0]}`);
-      debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} ${res.status}`);
       return { ok: false, status: res.status };
     }
     const data = (await res.json()) as T;
-    debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} ok ${Array.isArray(data) ? data.length : 'obj'}`);
     return { ok: true, status: res.status, data };
-  } catch (e) {
-    debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} err ${(e as Error)?.name ?? 'unknown'}`);
+  } catch {
     return { ok: false, status: 0 };
   } finally {
     clearTimeout(timer);
@@ -610,7 +604,6 @@ export async function GET(req: NextRequest) {
     departure: depRes.entry,
     arrival: arrRes.entry,
     sources: ['opensky-network.org'],
-    ...(searchParams.get('debug') === '1' ? { debug: debugStatuses.splice(0) } : {}),
     fetchedAtUtc: Date.now(),
   };
 
