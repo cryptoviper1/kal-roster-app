@@ -9,22 +9,32 @@ interface RunwayEnd {
   headingDeg: number;
 }
 
-interface OpenSkyFlight {
-  icao24: string;
-  firstSeen: number;
-  lastSeen: number;
-  estDepartureAirport?: string | null;
-  estArrivalAirport?: string | null;
-  callsign?: string | null;
+interface AeroApiFlight {
+  fa_flight_id: string;
+  ident?: string;
+  origin?: { code_icao?: string | null; code?: string | null } | null;
+  destination?: { code_icao?: string | null; code?: string | null } | null;
+  actual_off?: string | null;
+  actual_on?: string | null;
+  actual_runway_off?: string | null;
+  actual_runway_on?: string | null;
+  cancelled?: boolean;
 }
 
-interface OpenSkyTrackPoint {
-  time: number;
+interface AeroApiPosition {
+  altitude?: number | null; // FlightAware returns altitude in hundreds of feet (FL)
+  groundspeed?: number | null;
+  heading?: number | null;
+  latitude: number;
+  longitude: number;
+  timestamp: string;
+}
+
+interface TrackPoint {
   lat: number;
   lon: number;
-  baroAltM: number | null;
-  trueTrack: number | null;
-  onGround: boolean;
+  altFt: number | null;
+  headingDeg: number | null;
 }
 
 interface RunwayHistoryEntry {
@@ -43,16 +53,37 @@ interface RunwayHistoryPayload {
 }
 
 // ============================================================================
-// 1. In-memory caches (reused across warm Vercel serverless invocations)
+// 1. In-memory caches & monthly quota guard (70 lookups/month -> safely within $5/mo credit)
 // ============================================================================
-let cachedOAuthToken: { token: string; expiresAt: number } | null = null;
+const MAX_FLIGHTS_TO_ANALYZE = 5;
+const MONTHLY_QUERY_LIMIT = 70;
+const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const AEROAPI_BASE = 'https://aeroapi.flightaware.com/aeroapi';
+const OURAIRPORTS_RUNWAYS_CSV =
+  'https://davidmegginson.github.io/ourairports-data/runways.csv';
+
 let cachedRunwaysByIcao: Map<string, RunwayEnd[]> | null = null;
 let runwaysFetchPromise: Promise<Map<string, RunwayEnd[]>> | null = null;
 const responseCache = new Map<string, { data: RunwayHistoryPayload; expiresAt: number }>();
 
-const CACHE_TTL_MS = 30 * 60 * 1000; // 30 min
-const OURAIRPORTS_RUNWAYS_CSV =
-  'https://davidmegginson.github.io/ourairports-data/runways.csv';
+let monthlyCounter = { monthKey: '', count: 0 };
+
+function getCurrentMonthKey(): string {
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function checkAndIncrementMonthlyQuota(): { allowed: boolean; used: number; limit: number } {
+  const key = getCurrentMonthKey();
+  if (monthlyCounter.monthKey !== key) {
+    monthlyCounter = { monthKey: key, count: 0 };
+  }
+  if (monthlyCounter.count >= MONTHLY_QUERY_LIMIT) {
+    return { allowed: false, used: monthlyCounter.count, limit: MONTHLY_QUERY_LIMIT };
+  }
+  monthlyCounter.count += 1;
+  return { allowed: true, used: monthlyCounter.count, limit: MONTHLY_QUERY_LIMIT };
+}
 
 // ============================================================================
 // 2. Geometry & Runway Centerline Matching Helpers
@@ -81,7 +112,6 @@ function angularDiffDeg(a: number, b: number): number {
   return d > 180 ? 360 - d : d;
 }
 
-/** Local flat-earth projection in meters relative to (refLat, refLon) */
 function toLocalMeters(
   lat: number,
   lon: number,
@@ -96,41 +126,39 @@ function toLocalMeters(
   };
 }
 
-/**
- * Match a set of low-altitude ADS-B track points near an airport to the exact runway end
- * using BOTH ground track heading and perpendicular distance to each runway's extended centerline.
- */
+function normalizeRunwayIdent(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const clean = raw.trim().toUpperCase().replace(/^RWY\s*/i, '');
+  const m = clean.match(/^(\d{1,2})([LRC]?)$/);
+  if (!m) return null;
+  return m[1].padStart(2, '0') + m[2];
+}
+
 function matchRunwayFromTrack(
-  points: OpenSkyTrackPoint[],
+  points: TrackPoint[],
   runwayEnds: RunwayEnd[],
   mode: 'departure' | 'arrival'
 ): string | null {
   if (points.length === 0 || runwayEnds.length === 0) return null;
 
-  // Airport reference centroid
-  const refLat =
-    runwayEnds.reduce((s, r) => s + r.lat, 0) / runwayEnds.length;
-  const refLon =
-    runwayEnds.reduce((s, r) => s + r.lon, 0) / runwayEnds.length;
+  const refLat = runwayEnds.reduce((s, r) => s + r.lat, 0) / runwayEnds.length;
+  const refLon = runwayEnds.reduce((s, r) => s + r.lon, 0) / runwayEnds.length;
 
-  // Filter points within 18 km of airport & low altitude (< 1500m / ~5000ft)
+  // Filter low-altitude points within 18 km of the airport (< 6,000 ft)
   const nearPts = points.filter((p) => {
     const loc = toLocalMeters(p.lat, p.lon, refLat, refLon);
-    const distM = Math.hypot(loc.x, loc.y);
-    if (distM > 18_000) return false;
-    if (p.baroAltM !== null && p.baroAltM > 1800) return false;
+    if (Math.hypot(loc.x, loc.y) > 18_000) return false;
+    if (p.altFt !== null && p.altFt > 6000) return false;
     return true;
   });
 
   if (nearPts.length === 0) return null;
 
-  // Pick the closest 5 points to the runway (earliest for departure, latest for arrival)
   const sample =
     mode === 'departure'
       ? nearPts.slice(0, 6)
       : nearPts.slice(Math.max(0, nearPts.length - 6));
 
-  // Estimate aircraft true track from points (prefer consecutive point vector if > 200m apart, else trueTrack)
   const tracks: number[] = [];
   for (let i = 0; i < sample.length - 1; i++) {
     const a = sample[i];
@@ -143,14 +171,13 @@ function matchRunwayFromTrack(
   }
   if (tracks.length === 0) {
     for (const p of sample) {
-      if (p.trueTrack !== null && Number.isFinite(p.trueTrack)) {
-        tracks.push(p.trueTrack);
+      if (p.headingDeg !== null && Number.isFinite(p.headingDeg)) {
+        tracks.push(p.headingDeg);
       }
     }
   }
   if (tracks.length === 0) return null;
 
-  // Circular mean of observed track headings
   let sinSum = 0;
   let cosSum = 0;
   for (const h of tracks) {
@@ -166,7 +193,6 @@ function matchRunwayFromTrack(
     const hdgDiff = angularDiffDeg(avgTrackDeg, rwy.headingDeg);
     if (hdgDiff > 30) continue;
 
-    // Unit vector along runway direction (from threshold A -> opposite end B)
     const aLoc = toLocalMeters(rwy.lat, rwy.lon, refLat, refLon);
     const bLoc = toLocalMeters(rwy.otherLat, rwy.otherLon, refLat, refLon);
     const dx = bLoc.x - aLoc.x;
@@ -176,7 +202,6 @@ function matchRunwayFromTrack(
     const ux = dx / rwyLen;
     const uy = dy / rwyLen;
 
-    // Average perpendicular distance to extended centerline + directional sanity check
     let crossSum = 0;
     let validCount = 0;
     for (const pt of sample) {
@@ -186,8 +211,6 @@ function matchRunwayFromTrack(
       const alongM = vx * ux + vy * uy;
       const crossM = Math.abs(vx * uy - vy * ux);
 
-      // For departure: aircraft should be on runway or past threshold (alongM >= -800m)
-      // For arrival: aircraft should be on final approaching threshold or on runway (alongM <= rwyLen + 800m)
       if (mode === 'departure' && alongM < -1200) continue;
       if (mode === 'arrival' && alongM > rwyLen + 1200) continue;
 
@@ -199,7 +222,6 @@ function matchRunwayFromTrack(
     const meanCrossM = crossSum / validCount;
     if (meanCrossM > 450) continue;
 
-    // Combined score: cross-track meters + heading penalty
     const score = meanCrossM + hdgDiff * 8;
     if (score < bestScore) {
       bestScore = score;
@@ -245,14 +267,12 @@ async function loadRunwayDatabase(): Promise<Map<string, RunwayEnd[]>> {
       if (!res.ok) return map;
       const text = await res.text();
       const lines = text.split(/\r?\n/);
-      // Header: id,airport_ref,airport_ident,length_ft,width_ft,surface,lighted,closed,le_ident,le_latitude_deg,le_longitude_deg,le_elevation_ft,le_heading_degT,le_displaced_threshold_ft,he_ident,he_latitude_deg,he_longitude_deg,he_elevation_ft,he_heading_degT,...
       for (let i = 1; i < lines.length; i++) {
         const ln = lines[i];
         if (!ln) continue;
         const cols = parseCsvLine(ln);
         if (cols.length < 19) continue;
-        const closed = cols[7];
-        if (closed === '1') continue;
+        if (cols[7] === '1') continue; // closed
         const icao = cols[2]?.trim().toUpperCase();
         if (!icao || icao.length !== 4) continue;
         const leIdent = cols[8]?.trim().toUpperCase();
@@ -314,62 +334,23 @@ async function loadRunwayDatabase(): Promise<Map<string, RunwayEnd[]>> {
 }
 
 // ============================================================================
-// 4. OpenSky Network API Client (OAuth2 if configured, else anonymous)
+// 4. FlightAware AeroAPI v4 Helpers
 // ============================================================================
-async function getOpenSkyAuthHeader(): Promise<Record<string, string>> {
-  const clientId = process.env.OPENSKY_CLIENT_ID;
-  const clientSecret = process.env.OPENSKY_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return {};
-
-  const now = Date.now();
-  if (cachedOAuthToken && cachedOAuthToken.expiresAt > now + 60_000) {
-    return { Authorization: `Bearer ${cachedOAuthToken.token}` };
-  }
-
-  try {
-    const body = new URLSearchParams({
-      grant_type: 'client_credentials',
-      client_id: clientId,
-      client_secret: clientSecret,
-    });
-    const res = await fetch(
-      'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString(),
-      }
-    );
-    if (!res.ok) return {};
-    const data = (await res.json()) as { access_token?: string; expires_in?: number };
-    if (data.access_token) {
-      cachedOAuthToken = {
-        token: data.access_token,
-        expiresAt: now + (data.expires_in ?? 1800) * 1000,
-      };
-      return { Authorization: `Bearer ${data.access_token}` };
-    }
-  } catch {
-    // Fallback to anonymous
-  }
-  return {};
-}
-
-function normalizeCallsign(cs: string): string {
-  const clean = cs.trim().toUpperCase().replace(/\s+/g, '');
-  // Normalize KAL071 -> KAL71 so leading-zero mismatches never drop flights
-  return clean.replace(/^([A-Z]{3})0+(\d+)/, '$1$2');
-}
-
-async function fetchOpenSkyJson<T>(
-  url: string,
-  headers: Record<string, string>,
+async function fetchAeroApiJson<T>(
+  path: string,
+  apiKey: string,
   timeoutMs = 10_000
 ): Promise<{ ok: boolean; status: number; data?: T }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { headers, signal: controller.signal });
+    const res = await fetch(`${AEROAPI_BASE}${path}`, {
+      headers: {
+        'x-apikey': apiKey,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
     if (!res.ok) return { ok: false, status: res.status };
     const data = (await res.json()) as T;
     return { ok: true, status: res.status, data };
@@ -380,136 +361,34 @@ async function fetchOpenSkyJson<T>(
   }
 }
 
-async function analyzeAirportRunways(
+function summarizeRunwayCounts(
   airportIcao: string,
-  targetCallsignNorm: string,
-  mode: 'departure' | 'arrival',
-  beginSec: number,
-  endSec: number,
-  headers: Record<string, string>,
-  runwayEnds: RunwayEnd[]
-): Promise<{ entry: RunwayHistoryEntry; rateLimited: boolean }> {
-  const endpoint = mode === 'departure' ? 'departure' : 'arrival';
-  const listUrl = `https://opensky-network.org/api/flights/${endpoint}?airport=${encodeURIComponent(airportIcao)}&begin=${beginSec}&end=${endSec}`;
-  const listRes = await fetchOpenSkyJson<OpenSkyFlight[]>(listUrl, headers, 12_000);
-
-  if (listRes.status === 429) {
+  counts: Map<string, number>,
+  totalSampled: number
+): RunwayHistoryEntry {
+  const matched = Array.from(counts.values()).reduce((s, n) => s + n, 0);
+  if (matched === 0) {
     return {
-      rateLimited: true,
-      entry: {
-        airport: airportIcao,
-        runways: [],
-        summaryKo: 'OpenSky 요청 한도 초과 (잠시 후 재시도)',
-        verified: false,
-      },
+      airport: airportIcao,
+      runways: [],
+      summaryKo:
+        totalSampled > 0
+          ? `최근 ${totalSampled}편 확인 (활주로 미식별)`
+          : '최근 5편 기록 없음',
+      verified: false,
     };
   }
-
-  if (!listRes.ok || !Array.isArray(listRes.data)) {
-    return {
-      rateLimited: false,
-      entry: {
-        airport: airportIcao,
-        runways: [],
-        summaryKo: '최근 7일 OpenSky 기록 없음',
-        verified: false,
-      },
-    };
-  }
-
-  const matchedFlights = listRes.data
-    .filter((f) => f.callsign && normalizeCallsign(f.callsign) === targetCallsignNorm)
-    .sort((a, b) => b.lastSeen - a.lastSeen)
-    .slice(0, 7);
-
-  if (matchedFlights.length === 0) {
-    return {
-      rateLimited: false,
-      entry: {
-        airport: airportIcao,
-        runways: [],
-        summaryKo: '최근 7일 해당 편명 기록 없음',
-        verified: false,
-      },
-    };
-  }
-
-  if (runwayEnds.length === 0) {
-    return {
-      rateLimited: false,
-      entry: {
-        airport: airportIcao,
-        runways: [],
-        summaryKo: `최근 7일 ${matchedFlights.length}편 확인 (활주로 좌표 없음)`,
-        verified: false,
-      },
-    };
-  }
-
-  const counts = new Map<string, number>();
-  let matchedTrackCount = 0;
-
-  // Fetch tracks for up to 6 recent flights concurrently
-  const trackTargets = matchedFlights.slice(0, 6);
-  const trackResults = await Promise.all(
-    trackTargets.map(async (flt) => {
-      const refTime =
-        mode === 'departure'
-          ? Math.min(flt.lastSeen, flt.firstSeen + 180)
-          : Math.max(flt.firstSeen, flt.lastSeen - 180);
-      const trackUrl = `https://opensky-network.org/api/tracks/all?icao24=${encodeURIComponent(flt.icao24)}&time=${refTime}`;
-      const tr = await fetchOpenSkyJson<{
-        path?: Array<[number, number | null, number | null, number | null, number | null, boolean]>;
-      }>(trackUrl, headers, 9_000);
-      if (!tr.ok || !Array.isArray(tr.data?.path)) return null;
-      const pts: OpenSkyTrackPoint[] = tr.data.path
-        .filter((p) => typeof p[1] === 'number' && typeof p[2] === 'number')
-        .map((p) => ({
-          time: p[0],
-          lat: p[1] as number,
-          lon: p[2] as number,
-          baroAltM: typeof p[3] === 'number' ? p[3] : null,
-          trueTrack: typeof p[4] === 'number' ? p[4] : null,
-          onGround: Boolean(p[5]),
-        }));
-      return matchRunwayFromTrack(pts, runwayEnds, mode);
-    })
-  );
-
-  for (const rwy of trackResults) {
-    if (rwy) {
-      counts.set(rwy, (counts.get(rwy) ?? 0) + 1);
-      matchedTrackCount++;
-    }
-  }
-
-  if (matchedTrackCount === 0) {
-    return {
-      rateLimited: false,
-      entry: {
-        airport: airportIcao,
-        runways: [],
-        summaryKo: `최근 7일 ${matchedFlights.length}편 확인 (저고도 항적 미수신)`,
-        verified: false,
-      },
-    };
-  }
-
   const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
   const runways = sorted.slice(0, 3).map(([id]) => id);
   const countStr = sorted
     .slice(0, 3)
     .map(([id, cnt]) => `${id}(${cnt}회)`)
     .join(' · ');
-
   return {
-    rateLimited: false,
-    entry: {
-      airport: airportIcao,
-      runways,
-      summaryKo: `${countStr} / 최근 7일 ${matchedTrackCount}편`,
-      verified: true,
-    },
+    airport: airportIcao,
+    runways,
+    summaryKo: `${countStr} / 최근 ${matched}편`,
+    verified: true,
   };
 }
 
@@ -537,61 +416,162 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const cacheKey = `${normalizeCallsign(callsignRaw)}::${dep}::${dest}`;
+  const iataAlias = callsignRaw.replace(/^KAL0*/, 'KE');
+  const flightIdent = iataAlias !== callsignRaw ? `${callsignRaw} / ${iataAlias}` : callsignRaw;
+  const cacheKey = `${callsignRaw}::${dep}::${dest}`;
+
+  // Return 12-hour cached result without consuming monthly quota
   const cached = responseCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return NextResponse.json(cached.data);
   }
 
-  const iataAlias = callsignRaw.replace(/^KAL0*/, 'KE');
-  const flightIdent = iataAlias !== callsignRaw ? `${callsignRaw} / ${iataAlias}` : callsignRaw;
-  const targetNorm = normalizeCallsign(callsignRaw);
+  const apiKey = process.env.FLIGHTAWARE_API_KEY;
+  if (!apiKey) {
+    return NextResponse.json({
+      flightIdent,
+      departure: {
+        airport: dep,
+        runways: [],
+        summaryKo: 'FLIGHTAWARE_API_KEY 미설정',
+        verified: false,
+      },
+      arrival: {
+        airport: dest,
+        runways: [],
+        summaryKo: 'FLIGHTAWARE_API_KEY 미설정',
+        verified: false,
+      },
+      sources: ['flightaware.com'],
+      fetchedAtUtc: Date.now(),
+    } satisfies RunwayHistoryPayload);
+  }
 
-  // OpenSky /flights/departure & /arrival allow up to 7 days max (use 6.95 days to stay safely within limit)
-  const endSec = Math.floor(Date.now() / 1000);
-  const beginSec = endSec - Math.floor(6.95 * 24 * 3600);
+  // Monthly 70-query hard guard (keeps Personal tier safely inside $5/month free credit)
+  const quota = checkAndIncrementMonthlyQuota();
+  if (!quota.allowed) {
+    return NextResponse.json({
+      flightIdent,
+      departure: {
+        airport: dep,
+        runways: [],
+        summaryKo: `월 조회 한도(${quota.limit}회) 도달`,
+        verified: false,
+      },
+      arrival: {
+        airport: dest,
+        runways: [],
+        summaryKo: `월 조회 한도(${quota.limit}회) 도달`,
+        verified: false,
+      },
+      sources: ['flightaware.com'],
+      fetchedAtUtc: Date.now(),
+    } satisfies RunwayHistoryPayload);
+  }
 
-  const [authHeaders, runwayDb] = await Promise.all([
-    getOpenSkyAuthHeader(),
+  // 1) Fetch recent flights for this callsign (1 AeroAPI call = $0.005)
+  const [flightsRes, runwayDb] = await Promise.all([
+    fetchAeroApiJson<{ flights?: AeroApiFlight[] }>(
+      `/flights/${encodeURIComponent(callsignRaw)}?max_pages=1`,
+      apiKey,
+      12_000
+    ),
     loadRunwayDatabase(),
   ]);
 
-  const [depRes, arrRes] = await Promise.all([
-    analyzeAirportRunways(
-      dep,
-      targetNorm,
-      'departure',
-      beginSec,
-      endSec,
-      authHeaders,
-      runwayDb.get(dep) ?? []
-    ),
-    analyzeAirportRunways(
-      dest,
-      targetNorm,
-      'arrival',
-      beginSec,
-      endSec,
-      authHeaders,
-      runwayDb.get(dest) ?? []
-    ),
-  ]);
+  if (!flightsRes.ok || !Array.isArray(flightsRes.data?.flights)) {
+    const errMsg =
+      flightsRes.status === 429
+        ? 'FlightAware 분당 한도 초과 (잠시 후 재시도)'
+        : flightsRes.status === 401 || flightsRes.status === 403
+          ? 'FlightAware API 키 확인 필요'
+          : 'FlightAware 기록 조회 실패';
+    return NextResponse.json({
+      flightIdent,
+      departure: { airport: dep, runways: [], summaryKo: errMsg, verified: false },
+      arrival: { airport: dest, runways: [], summaryKo: errMsg, verified: false },
+      sources: ['flightaware.com'],
+      fetchedAtUtc: Date.now(),
+    } satisfies RunwayHistoryPayload);
+  }
+
+  // Filter completed (or airborne) flights matching DEP -> DEST, latest 5 flights
+  const recentFlights = flightsRes.data.flights
+    .filter((f) => {
+      if (f.cancelled) return false;
+      if (!f.actual_off && !f.actual_on) return false;
+      const orig = (f.origin?.code_icao || f.origin?.code || '').toUpperCase();
+      const dst = (f.destination?.code_icao || f.destination?.code || '').toUpperCase();
+      return orig === dep && dst === dest;
+    })
+    .slice(0, MAX_FLIGHTS_TO_ANALYZE);
+
+  const depRunwayEnds = runwayDb.get(dep) ?? [];
+  const arrRunwayEnds = runwayDb.get(dest) ?? [];
+  const depCounts = new Map<string, number>();
+  const arrCounts = new Map<string, number>();
+
+  // 2) For each of the latest 5 flights: use actual_runway_off/on if provided, else fetch /track ($0.012 each)
+  // Run with concurrency = 2 to stay well under Personal tier 10 req/min rate limit
+  const queue = [...recentFlights];
+  const worker = async () => {
+    while (queue.length > 0) {
+      const flt = queue.shift();
+      if (!flt) break;
+
+      let depRwy = normalizeRunwayIdent(flt.actual_runway_off);
+      let arrRwy = normalizeRunwayIdent(flt.actual_runway_on);
+
+      const needDepTrack = !depRwy && Boolean(flt.actual_off) && depRunwayEnds.length > 0;
+      const needArrTrack = !arrRwy && Boolean(flt.actual_on) && arrRunwayEnds.length > 0;
+
+      if ((needDepTrack || needArrTrack) && flt.fa_flight_id) {
+        const trackRes = await fetchAeroApiJson<{ positions?: AeroApiPosition[] }>(
+          `/flights/${encodeURIComponent(flt.fa_flight_id)}/track`,
+          apiKey,
+          10_000
+        );
+        if (trackRes.ok && Array.isArray(trackRes.data?.positions)) {
+          const pts: TrackPoint[] = trackRes.data.positions
+            .filter(
+              (p) => typeof p.latitude === 'number' && typeof p.longitude === 'number'
+            )
+            .map((p) => ({
+              lat: p.latitude,
+              lon: p.longitude,
+              // AeroAPI altitude is in hundreds of feet (e.g. 12 = 1,200 ft)
+              altFt: typeof p.altitude === 'number' ? p.altitude * 100 : null,
+              headingDeg: typeof p.heading === 'number' ? p.heading : null,
+            }));
+
+          if (needDepTrack) {
+            depRwy = matchRunwayFromTrack(pts, depRunwayEnds, 'departure');
+          }
+          if (needArrTrack) {
+            arrRwy = matchRunwayFromTrack(pts, arrRunwayEnds, 'arrival');
+          }
+        }
+      }
+
+      if (depRwy) depCounts.set(depRwy, (depCounts.get(depRwy) ?? 0) + 1);
+      if (arrRwy) arrCounts.set(arrRwy, (arrCounts.get(arrRwy) ?? 0) + 1);
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
 
   const payload: RunwayHistoryPayload = {
     flightIdent,
-    departure: depRes.entry,
-    arrival: arrRes.entry,
-    sources: ['opensky-network.org'],
+    departure: summarizeRunwayCounts(dep, depCounts, recentFlights.length),
+    arrival: summarizeRunwayCounts(dest, arrCounts, recentFlights.length),
+    sources: ['flightaware.com'],
     fetchedAtUtc: Date.now(),
   };
 
-  // Cache only if not rate-limited
-  if (!depRes.rateLimited && !arrRes.rateLimited) {
-    responseCache.set(cacheKey, {
-      data: payload,
-      expiresAt: Date.now() + CACHE_TTL_MS,
-    });
-  }
+  responseCache.set(cacheKey, {
+    data: payload,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
 
   return NextResponse.json(payload);
 }
