@@ -344,6 +344,7 @@ async function fetchAeroApiJson<T>(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+<<<<<<< HEAD
     const res = await fetch(`${AEROAPI_BASE}${path}`, {
       headers: {
         'x-apikey': apiKey,
@@ -352,6 +353,13 @@ async function fetchAeroApiJson<T>(
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, status: res.status };
+=======
+    const res = await fetch(url, { headers, signal: controller.signal });
+    if (!res.ok) {
+      console.error(`[runway-history] OpenSky ${res.status} for ${url.split('?')[0]}`);
+      return { ok: false, status: res.status };
+    }
+>>>>>>> d4875658124eebd71ac9ce34536b9a18588e0dea
     const data = (await res.json()) as T;
     return { ok: true, status: res.status, data };
   } catch {
@@ -363,11 +371,45 @@ async function fetchAeroApiJson<T>(
 
 function summarizeRunwayCounts(
   airportIcao: string,
+<<<<<<< HEAD
   counts: Map<string, number>,
   totalSampled: number
 ): RunwayHistoryEntry {
   const matched = Array.from(counts.values()).reduce((s, n) => s + n, 0);
   if (matched === 0) {
+=======
+  targetCallsignNorm: string,
+  mode: 'departure' | 'arrival',
+  beginSec: number,
+  endSec: number,
+  headers: Record<string, string>,
+  runwayEnds: RunwayEnd[]
+): Promise<{ entry: RunwayHistoryEntry; rateLimited: boolean }> {
+  const endpoint = mode === 'departure' ? 'departure' : 'arrival';
+  // OpenSky /flights/departure & /arrival reject intervals larger than two days,
+  // so split the 7-day window into <=2-day chunks and merge the results.
+  const chunkSec = 2 * 24 * 3600 - 60;
+  const chunks: Array<{ begin: number; end: number }> = [];
+  for (let b = beginSec; b < endSec; b += chunkSec) {
+    chunks.push({ begin: b, end: Math.min(b + chunkSec, endSec) });
+  }
+  const chunkResults = await Promise.all(
+    chunks.map(({ begin, end }) =>
+      fetchOpenSkyJson<OpenSkyFlight[]>(
+        `https://opensky-network.org/api/flights/${endpoint}?airport=${encodeURIComponent(airportIcao)}&begin=${begin}&end=${end}`,
+        headers,
+        12_000
+      )
+    )
+  );
+  const listRes: { ok: boolean; status: number; data?: OpenSkyFlight[] } = {
+    ok: chunkResults.some((r) => r.ok || r.status === 404),
+    status: chunkResults.find((r) => r.status === 429)?.status ?? 200,
+    data: chunkResults.flatMap((r) => (r.ok && Array.isArray(r.data) ? r.data : [])),
+  };
+
+  if (listRes.status === 429) {
+>>>>>>> d4875658124eebd71ac9ce34536b9a18588e0dea
     return {
       airport: airportIcao,
       runways: [],
@@ -447,6 +489,7 @@ export async function GET(req: NextRequest) {
     } satisfies RunwayHistoryPayload);
   }
 
+<<<<<<< HEAD
   // Monthly 70-query hard guard (keeps Personal tier safely inside $5/month free credit)
   const quota = checkAndIncrementMonthlyQuota();
   if (!quota.allowed) {
@@ -468,6 +511,11 @@ export async function GET(req: NextRequest) {
       fetchedAtUtc: Date.now(),
     } satisfies RunwayHistoryPayload);
   }
+=======
+  // 7-day lookback; analyzeAirportRunways splits it into <=2-day OpenSky chunks
+  const endSec = Math.floor(Date.now() / 1000);
+  const beginSec = endSec - Math.floor(6.95 * 24 * 3600);
+>>>>>>> d4875658124eebd71ac9ce34536b9a18588e0dea
 
   // 1) Fetch recent flights for this callsign (1 AeroAPI call = $0.005)
   const [flightsRes, runwayDb] = await Promise.all([
