@@ -342,7 +342,7 @@ async function getOpenSkyAuthHeader(): Promise<Record<string, string>> {
         body: body.toString(),
       }
     );
-    if (!res.ok) return {};
+    if (!res.ok) { debugStatuses.push(`token ${res.status}`); return {}; }
     const data = (await res.json()) as { access_token?: string; expires_in?: number };
     if (data.access_token) {
       cachedOAuthToken = {
@@ -351,7 +351,8 @@ async function getOpenSkyAuthHeader(): Promise<Record<string, string>> {
       };
       return { Authorization: `Bearer ${data.access_token}` };
     }
-  } catch {
+  } catch (e) {
+    debugStatuses.push(`token err ${(e as Error)?.name ?? 'unknown'}`);
     // Fallback to anonymous
   }
   return {};
@@ -378,8 +379,10 @@ async function fetchOpenSkyJson<T>(
       return { ok: false, status: res.status };
     }
     const data = (await res.json()) as T;
+    debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} ok ${Array.isArray(data) ? data.length : 'obj'}`);
     return { ok: true, status: res.status, data };
-  } catch {
+  } catch (e) {
+    debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} err ${(e as Error)?.name ?? 'unknown'}`);
     return { ok: false, status: 0 };
   } finally {
     clearTimeout(timer);
