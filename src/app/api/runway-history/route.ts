@@ -372,6 +372,7 @@ async function fetchOpenSkyJson<T>(
     const res = await fetch(url, { headers, signal: controller.signal });
     if (!res.ok) {
       console.error(`[runway-history] OpenSky ${res.status} for ${url.split('?')[0]}`);
+      debugStatuses.push(`${url.split('?')[0].split('/').slice(-2).join('/')} ${res.status}`);
       return { ok: false, status: res.status };
     }
     const data = (await res.json()) as T;
@@ -604,6 +605,7 @@ export async function GET(req: NextRequest) {
     departure: depRes.entry,
     arrival: arrRes.entry,
     sources: ['opensky-network.org'],
+    ...(searchParams.get('debug') === '1' ? { debug: debugStatuses.splice(0) } : {}),
     fetchedAtUtc: Date.now(),
   };
 
