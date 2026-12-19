@@ -390,8 +390,27 @@ async function analyzeAirportRunways(
   runwayEnds: RunwayEnd[]
 ): Promise<{ entry: RunwayHistoryEntry; rateLimited: boolean }> {
   const endpoint = mode === 'departure' ? 'departure' : 'arrival';
-  const listUrl = `https://opensky-network.org/api/flights/${endpoint}?airport=${encodeURIComponent(airportIcao)}&begin=${beginSec}&end=${endSec}`;
-  const listRes = await fetchOpenSkyJson<OpenSkyFlight[]>(listUrl, headers, 12_000);
+  // OpenSky /flights/departure & /arrival reject intervals larger than two days,
+  // so split the 7-day window into <=2-day chunks and merge the results.
+  const chunkSec = 2 * 24 * 3600 - 60;
+  const chunks: Array<{ begin: number; end: number }> = [];
+  for (let b = beginSec; b < endSec; b += chunkSec) {
+    chunks.push({ begin: b, end: Math.min(b + chunkSec, endSec) });
+  }
+  const chunkResults = await Promise.all(
+    chunks.map(({ begin, end }) =>
+      fetchOpenSkyJson<OpenSkyFlight[]>(
+        `https://opensky-network.org/api/flights/${endpoint}?airport=${encodeURIComponent(airportIcao)}&begin=${begin}&end=${end}`,
+        headers,
+        12_000
+      )
+    )
+  );
+  const listRes: { ok: boolean; status: number; data?: OpenSkyFlight[] } = {
+    ok: chunkResults.some((r) => r.ok || r.status === 404),
+    status: chunkResults.find((r) => r.status === 429)?.status ?? 200,
+    data: chunkResults.flatMap((r) => (r.ok && Array.isArray(r.data) ? r.data : [])),
+  };
 
   if (listRes.status === 429) {
     return {
@@ -547,7 +566,7 @@ export async function GET(req: NextRequest) {
   const flightIdent = iataAlias !== callsignRaw ? `${callsignRaw} / ${iataAlias}` : callsignRaw;
   const targetNorm = normalizeCallsign(callsignRaw);
 
-  // OpenSky /flights/departure & /arrival allow up to 7 days max (use 6.95 days to stay safely within limit)
+  // 7-day lookback; analyzeAirportRunways splits it into <=2-day OpenSky chunks
   const endSec = Math.floor(Date.now() / 1000);
   const beginSec = endSec - Math.floor(6.95 * 24 * 3600);
 
