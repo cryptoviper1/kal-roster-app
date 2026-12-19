@@ -370,7 +370,10 @@ async function fetchOpenSkyJson<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { headers, signal: controller.signal });
-    if (!res.ok) return { ok: false, status: res.status };
+    if (!res.ok) {
+      console.error(`[runway-history] OpenSky ${res.status} for ${url.split('?')[0]}`);
+      return { ok: false, status: res.status };
+    }
     const data = (await res.json()) as T;
     return { ok: true, status: res.status, data };
   } catch {
