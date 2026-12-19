@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+const debugStatuses: string[] = [];
+
 interface RunwayEnd {
   ident: string;
   lat: number;
